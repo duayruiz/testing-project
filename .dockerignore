@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.git/
+.github/
+.gitignore
+.dockerignore
+Dockerfile
+*.md
+docs/
+OrderService.Tests/
