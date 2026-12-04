@@ -324,7 +324,7 @@ Decisions:
 
 | What | Run | Result |
 |---|---|---|
-| First green run on main | TODO link | TODO |
+| First run on main (cold caches) | [#1](https://github.com/duayruiz/testing-project/actions/runs/47248332998) | green first time, 3m 49s total. format 37s, test 51s, dependency-scan 27s, image 2m 14s, push 22s, deploy 12s. image.tar artifact 89 MB |
 | Second run, caches warm (NuGet restore / docker layers) | TODO link | TODO timings before/after |
 | PR with a formatting error | TODO link | TODO |
 | PR with Newtonsoft.Json 9.0.1 | TODO link | TODO |
