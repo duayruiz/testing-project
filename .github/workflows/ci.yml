@@ -1,0 +1,212 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      redeploy_only:
+        description: Skip build and scans, only (re)deploy an image that is already in GHCR
+        type: boolean
+        default: false
+      image_tag:
+        description: Tag to redeploy (full commit SHA). Empty = HEAD of main. Only used with redeploy_only
+        type: string
+        required: false
+
+# default token is read-only, jobs that need more ask for it
+permissions:
+  contents: read
+
+# a new push to a PR cancels the old run. On main runs queue up instead, so two deploys never overlap
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  IMAGE: ghcr.io/${{ github.repository_owner }}/orderservice
+
+jobs:
+  format:
+    if: ${{ !inputs.redeploy_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - run: dotnet format --verify-no-changes
+
+  test:
+    if: ${{ !inputs.redeploy_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - run: dotnet restore
+      - run: dotnet build -c Release --no-restore
+      - run: dotnet test -c Release --no-build
+
+  # Report only. Nothing "needs" this job and continue-on-error keeps the run green,
+  # the findings go to the job summary. The gate is the image scan below.
+  dependency-scan:
+    if: ${{ !inputs.redeploy_only }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - run: dotnet restore
+      - name: List vulnerable packages
+        run: |
+          dotnet list package --vulnerable --include-transitive | tee vulnerable.txt
+          {
+            echo '### NuGet vulnerability report'
+            echo '```'
+            cat vulnerable.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # the command exits 0 even when it finds something, so flag it by hand
+          if grep -q 'has the following vulnerable packages' vulnerable.txt; then
+            echo '::warning title=Vulnerable NuGet packages::See the job summary for the list'
+          fi
+
+  # Build + scan run on every PR, with a read-only token. Nothing in this job can push.
+  image:
+    needs: [format, test]
+    if: ${{ !inputs.redeploy_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # third-party actions are pinned to a commit, tags can be moved (trivy-action, March 2026)
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Date for the apt layer
+        id: date
+        run: echo "today=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: APT_REFRESH=${{ steps.date.outputs.today }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan image (gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      # hand the scanned image to the push job as a file, so what gets pushed is
+      # exactly what passed the gate and not a second build
+      - name: Save image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker save --output image.tar "$IMAGE:$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  # Only job with packages: write, and it only runs on main.
+  push:
+    needs: [image]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+      - run: docker load --input image.tar
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker push "$IMAGE:$GITHUB_SHA"
+
+  # Deploy target is the Actions runner itself, there is no real host behind this.
+  deploy:
+    needs: [push]
+    # !cancelled() switches off the implicit "all needs succeeded" check (needed so a
+    # redeploy can run while push is skipped), so the push result is checked by hand.
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      (needs.push.result == 'success' || inputs.redeploy_only)
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    env:
+      TAG: ${{ inputs.redeploy_only && inputs.image_tag || github.sha }}
+      CONTAINER: orderservice
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Replace the running container
+        id: replace
+        run: |
+          # pull first: if the tag does not exist we fail before touching what is running
+          docker pull "$IMAGE:$TAG"
+          previous=$(docker inspect --format '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          docker stop "$CONTAINER" 2>/dev/null || true
+          docker rm "$CONTAINER" 2>/dev/null || true
+          docker run -d --name "$CONTAINER" --restart unless-stopped \
+            -p 8080:8080 -e APP_VERSION="$TAG" "$IMAGE:$TAG"
+      - name: Verify /health and /version
+        run: |
+          for i in $(seq 1 15); do
+            version=$(curl -fsS http://localhost:8080/version || true)
+            if [ "$version" = "$TAG" ]; then
+              curl -fsS http://localhost:8080/health
+              echo
+              echo "deployed $TAG"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "expected version $TAG, got '$version'"
+          docker logs "$CONTAINER" || true
+          exit 1
+      - name: Roll back to the previous image
+        if: failure() && steps.replace.outputs.previous != ''
+        env:
+          PREVIOUS: ${{ steps.replace.outputs.previous }}
+        run: |
+          docker stop "$CONTAINER" 2>/dev/null || true
+          docker rm "$CONTAINER" 2>/dev/null || true
+          docker run -d --name "$CONTAINER" --restart unless-stopped \
+            -p 8080:8080 -e APP_VERSION="${PREVIOUS##*:}" "$PREVIOUS"
