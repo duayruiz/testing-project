@@ -24,3 +24,5 @@ app.Run();
 
 // lets the test project reference Program through WebApplicationFactory
 public partial class Program { }
+
+class   Ugly {public int X;}
