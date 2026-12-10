@@ -319,16 +319,20 @@ Decisions:
 - `concurrency`: a new push to a PR cancels the older run. Runs on main are not cancelled, they
   queue, so two deploys can't overlap.
 
-<!-- TODO: fill this in from real runs after the first push. Do not submit with this comment in. -->
 ### Runs
 
 | What | Run | Result |
 |---|---|---|
 | First run on main (cold caches) | [#1](https://github.com/duayruiz/testing-project/actions/runs/47248332998) | green first time, 3m 49s total. format 37s, test 51s, dependency-scan 27s, image 2m 14s, push 22s, deploy 12s. image.tar artifact 89 MB |
-| Second run, caches warm (NuGet restore / docker layers) | TODO link | TODO timings before/after |
-| PR with a formatting error | TODO link | TODO |
-| PR with Newtonsoft.Json 9.0.1 | TODO link | TODO |
-| Manual redeploy (redeploy_only) | TODO link | TODO |
+| Second run on main (warm caches) | [#2](https://github.com/duayruiz/testing-project/actions/runs/47248955560) | green, 2m 34s total (was 3m 49s). image 2m 14s -> 1m 05s (docker layer cache), test 51s -> 29s (NuGet cache). format 42s and dependency-scan 25s did not really move. Logs: run 1 says `Cache not found` in all three dotnet jobs and 0 CACHED docker steps, run 2 says `Cache restored from key: nuget-Linux-403b...` and 9 CACHED docker steps |
+| PR with a formatting error | [PR #1](https://github.com/duayruiz/testing-project/pull/1), [run #3](https://github.com/duayruiz/testing-project/actions/runs/48649826956) | red. format failed with exit code 2 (`error WHITESPACE` on Program.cs line 28). test and dependency-scan green because they run in parallel. image, push and deploy skipped |
+| PR with Newtonsoft.Json 9.0.1 | [PR #2](https://github.com/duayruiz/testing-project/pull/2), [run #4](https://github.com/duayruiz/testing-project/actions/runs/48649832827) | red. format and test green. dependency-scan green with a warning annotation and the package listed in the summary. image failed at the Trivy step: `Total: 1 (HIGH: 1, CRITICAL: 0)`, CVE-2024-21907, exit code 1. No image.tar was uploaded. push and deploy skipped |
+| Manual redeploy (redeploy_only) | [run #5](https://github.com/duayruiz/testing-project/actions/runs/48649880618) | green in 19s. Only deploy ran, the other five jobs show as skipped. Pulled the image for HEAD of main (`09a5f70...`) and `/version` returned that SHA |
+| Manual redeploy of an older tag | [run #6](https://github.com/duayruiz/testing-project/actions/runs/48650028851) | green. `image_tag` set to the first image (`bff853c...`), deploy pulled it and `/version` returned `bff853c...`. This is the rollback path |
+
+Both PRs stay open and unmerged on purpose, they are only there as evidence.
+
+Not tested: a gate failing on a push straight to main. I did not want to leave main red for that. It is the same `needs` chain the PRs went through, plus the `needs.push.result == 'success'` check on deploy.
 
 ## Part 4 - deploy
 
